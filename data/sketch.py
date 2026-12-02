@@ -8,8 +8,8 @@ The sketching matrix is distributed by rows: each MPI rank owns the rows
 of Ω corresponding to its owned rows of the kernel matrix A.
 
 Supported sketching methods:
-1. Gaussian: Dense random matrix with i.i.d. N(0,1) entries
-2. SRHT: Subsampled Randomized Hadamard Transform (faster application)
+1. Gaussian: Dense random matrix with i.i.d. N(0,1) entries (used by the pipeline)
+2. SRHT-style and sparse sketches (experimental, see their docstrings)
 """
 
 import numpy as np
@@ -126,10 +126,13 @@ def generate_srht_block(
     seed: int = 42,
 ) -> np.ndarray:
     """
-    Generate the local block of the SRHT (Subsampled Randomized Hadamard Transform) matrix.
-    
-    SRHT is faster to apply than Gaussian: O(n log l) vs O(nl).
-    
+    Generate the local block of an SRHT-style (Hadamard-based) sketching matrix.
+
+    Experimental and not used by the default pipeline. This builds Ω densely
+    entry by entry and multiplies it like a dense matrix, so it does not have
+    the O(n log l) cost of a true fast SRHT, and the l columns are sampled only
+    from the first power-of-two >= l Hadamard columns rather than from all n.
+
     The SRHT matrix is: Ω = sqrt(n/l) * D * H * S
     where:
         - D is a diagonal matrix of random signs
@@ -261,12 +264,12 @@ def get_sketching_method_info(method: str) -> dict:
             'cons': ['Slow for large l', 'High memory usage'],
         },
         'srht': {
-            'name': 'Subsampled Randomized Hadamard Transform',
-            'description': 'Fast structured random matrix using Hadamard transform',
-            'time_complexity': 'O(n log l) to apply',
-            'space_complexity': 'O(l) storage for indices',
-            'pros': ['Fast application', 'Low memory', 'Good approximation'],
-            'cons': ['Requires power-of-2 sizes', 'Slightly weaker guarantees'],
+            'name': 'SRHT-style Hadamard sketch (experimental)',
+            'description': 'Hadamard-based sketch, built and applied densely here',
+            'time_complexity': 'O(nl) as implemented (a true fast SRHT is O(n log n))',
+            'space_complexity': 'O(nl) dense, as implemented',
+            'pros': ['Deterministic structure'],
+            'cons': ['Not a fast transform in this implementation', 'Not used by the pipeline'],
         },
         'sparse': {
             'name': 'Sparse Sketching',

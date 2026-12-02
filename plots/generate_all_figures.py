@@ -5,15 +5,14 @@ Usage:
     cd plots
     python generate_all_figures.py
 
-Output figures:
-    figures/figure2_spectral.png
-    figures/figure4_cross_dataset_ell.png
-    figures/figure5_cross_dataset_k.png
-    figures/figure6_kernel_sensitivity.png
-    figures/figure7_memory_scaling.png
-    figures/figure8_runtime_vs_n.png
-    figures/scaling_P.png
-    plots/heatmap_runtime.pdf (from scaling_analysis.py)
+Output figures (in plots/figures/ unless noted):
+    figure2_spectral.png            <- eigenvalues_*.json        (experiments/accuracy_sweep.py spectrum)
+    figure4_cross_dataset_ell.png   <- error_vs_ell_*.json       (experiments/accuracy_sweep.py ell)
+    figure5_cross_dataset_k.png     <- error_vs_k_*.json         (experiments/accuracy_sweep.py k)
+    figure6_kernel_sensitivity.png  <- error_vs_c_*.json         (experiments/accuracy_sweep.py c)
+    figure7_memory_scaling.png      <- memory_scaling.json       (generate_memory_scaling_data.py, a model)
+    figure8_runtime_vs_n.png        <- runtime_comparison.json   (experiments/runtime_comparison.py)
+    plots/heatmap_runtime.png       <- results/mpi_blas_grid.json (experiments/run_mpi_blas_grid.py)
 """
 
 import os
@@ -41,7 +40,6 @@ def main():
         'plot_figure6_kernel_sensitivity.py',
         'plot_figure7_memory_scaling.py',
         'plot_figure8_runtime_vs_n.py',
-        'plot_scaling_comparison.py',
     ]
 
     success = 0

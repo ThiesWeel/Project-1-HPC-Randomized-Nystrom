@@ -60,35 +60,45 @@ def create_col_communicator(comm: MPI.Comm, i: int, j: int, p: int) -> MPI.Comm:
     return col_comm
 
 
+def reduce_Y_partial(Y_partial: np.ndarray, row_comm: MPI.Comm) -> np.ndarray:
+    """
+    Sum the partial products A_ij @ Ω_{J_j} across a process row.
+
+    Rank (i, j) only holds the contribution of its own column block J_j.
+    The row block Y_{I_i} = sum_j A_ij @ Ω_{J_j} needs an Allreduce over the
+    row communicator. Every way of computing Y (explicit or matrix-free) goes
+    through this function, so the reduction cannot be skipped.
+
+    Args:
+        Y_partial: This rank's contribution A_ij @ Ω_{J_j}, shape (n_rows_local, l)
+        row_comm: MPI communicator for processes in the same grid row
+
+    Returns:
+        Y_local: Row block Y_{I_i}, shape (n_rows_local, l), replicated across the row
+    """
+    Y_partial = np.ascontiguousarray(Y_partial, dtype=np.float64)
+    Y_local = np.empty_like(Y_partial)
+    row_comm.Allreduce(Y_partial, Y_local, op=MPI.SUM)
+    return Y_local
+
+
 def compute_Y_local(
     A_local: np.ndarray,
     Omega_col_block: np.ndarray,
     row_comm: MPI.Comm,
 ) -> np.ndarray:
     """
-    Compute local contribution to Y = A @ Ω and reduce across row.
-    
-    Each rank (i, j) computes:
-        Y_partial = A_ij @ Ω_{J_j}
-    
-    Then sum across all j in the same row to get Y_{I_i}.
-    
+    Compute Y_{I_i} = sum_j A_ij @ Ω_{J_j} from an explicitly stored kernel block.
+
     Args:
         A_local: Local kernel block A_ij of shape (n_rows_local, n_cols_local)
         Omega_col_block: Ω rows corresponding to column indices, shape (n_cols_local, l)
         row_comm: MPI communicator for processes in the same row
-        
+
     Returns:
         Y_local: Local block of Y, shape (n_rows_local, l)
     """
-    # Local contribution: A_ij @ Omega_{J_j}
-    Y_partial = A_local @ Omega_col_block
-    
-    # Sum across row communicator
-    Y_local = np.zeros_like(Y_partial)
-    row_comm.Allreduce(Y_partial, Y_local, op=MPI.SUM)
-    
-    return Y_local
+    return reduce_Y_partial(A_local @ Omega_col_block, row_comm)
 
 
 def compute_B(
@@ -128,36 +138,35 @@ def compute_B_pseudoinverse(
     regularization: float = 1e-10,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Compute the pseudoinverse of B using SVD.
-    
-    B⁺ = V @ Σ⁺ @ Uᵀ
-    
-    Also returns the SVD factors for potential use in truncation.
-    
+    Compute the (truncated) pseudoinverse of the symmetric PSD matrix B.
+
+    Uses an eigendecomposition B = V diag(λ) Vᵀ and inverts only eigenvalues
+    λ > regularization * λ_max. Eigenvalues at or below the threshold
+    (including small negative ones caused by rounding) are dropped. An SVD
+    would report |λ| for a negative eigenvalue and invert it with the wrong
+    sign, which is why it is not used here.
+
     Args:
         B: Symmetric matrix of shape (l, l)
-        regularization: Small value to add for numerical stability
-        
+        regularization: Relative cut-off for small eigenvalues
+
     Returns:
-        B_pinv: Pseudoinverse of B, shape (l, l)
-        U: Left singular vectors, shape (l, l)
-        S: Singular values, shape (l,)
+        B_pinv: Pseudoinverse of B, shape (l, l), symmetric PSD
+        V: Eigenvectors of B, shape (l, l)
+        lam: Eigenvalues of B (ascending), shape (l,)
     """
-    # Symmetrize B for numerical stability
     B_sym = 0.5 * (B + B.T)
-    
-    # SVD of B
-    U, S, Vt = np.linalg.svd(B_sym, full_matrices=False)
-    
-    # Compute pseudoinverse with regularization
-    # S_inv[i] = 1/S[i] if S[i] > threshold, else 0
-    threshold = regularization * np.max(S) if np.max(S) > 0 else regularization
-    S_inv = np.where(S > threshold, 1.0 / S, 0.0)
-    
-    # B⁺ = V @ diag(S_inv) @ Uᵀ = U @ diag(S_inv) @ Uᵀ (since B is symmetric)
-    B_pinv = (U * S_inv) @ U.T
-    
-    return B_pinv, U, S
+    lam, V = np.linalg.eigh(B_sym)
+
+    lam_max = lam[-1]
+    threshold = regularization * lam_max if lam_max > 0 else regularization
+    lam_inv = np.zeros_like(lam)
+    keep = lam > threshold
+    lam_inv[keep] = 1.0 / lam[keep]
+
+    B_pinv = (V * lam_inv) @ V.T
+
+    return B_pinv, V, lam
 
 
 def compute_nystrom_factors(
@@ -269,69 +278,73 @@ def compute_nystrom_full_pipeline(
     col_comm: MPI.Comm,
     verbose: bool = False,
     rank: int = 0,
-    Y_local_precomputed: np.ndarray = None,
+    Y_partial: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
     Full Nystrom approximation pipeline.
-    
+
     Computes rank-k truncation [[A_Nyst]]_k where:
         A_Nyst = (A @ Omega) @ (Omega^T @ A @ Omega)^+ @ (Omega^T @ A)
-    
+
     Returns the implicit representation:
         [[A_Nyst]]_k = U_k @ diag(Lambda_k) @ U_k^T
-    
-    Memory-Efficient Mode (Matrix-Free):
-        When Y_local_precomputed is provided, A_local can be None.
-        This enables matrix-free computation where Y = A @ Omega is computed
-        in chunks without ever storing the full kernel matrix A.
-    
+
+    Two ways to provide A @ Omega:
+        - Explicit: pass the stored kernel block A_local = A_ij.
+        - Matrix-free: pass Y_partial = A_ij @ Ω_{J_j}, computed in chunks
+          without storing A_ij (see data.kernel.kernel_omega_product_chunked),
+          and leave A_local as None.
+    In both cases the partial product is summed across the process row
+    (reduce_Y_partial) before it is used.
+
     Args:
-        A_local: Local kernel block A_ij (can be None if Y_local_precomputed given)
+        A_local: Local kernel block A_ij (None in matrix-free mode)
         Omega_row_local: Omega rows for this rank's row indices
         Omega_col_block: Omega rows for this rank's column indices
         k: Target rank
         comm: Global communicator
         row_comm: Row communicator
         col_comm: Column communicator
-        verbose: Print debug info
-        rank: MPI rank for printing
-        Y_local_precomputed: Pre-computed Y = A @ Omega (for matrix-free mode)
-        
+        verbose: Unused, kept for API compatibility
+        rank: Unused, kept for API compatibility
+        Y_partial: This rank's partial product A_ij @ Ω_{J_j} (matrix-free mode)
+
     Returns:
         U_k_local: Local block of eigenvectors, shape (n_rows_local, k)
         Lambda_k: Top k eigenvalues, shape (k,)
-        info: Dictionary with intermediate values
+        info: Dictionary with intermediate values; info['t_Y_reduce'] is the
+              wall time of the row Allreduce on this rank (seconds)
     """
-    info = {}
-    
-    # Step 3: Compute Y = A @ Omega
-    if Y_local_precomputed is not None:
-        # Matrix-free mode: Y already computed (in chunks, without storing A)
-        Y_local = Y_local_precomputed
-        info['matrix_free'] = True
-    else:
-        # Standard mode: compute Y from explicit kernel
-        Y_local = compute_Y_local(A_local, Omega_col_block, row_comm)
-        info['matrix_free'] = False
+    if (A_local is None) == (Y_partial is None):
+        raise ValueError("Pass exactly one of A_local (explicit) or Y_partial (matrix-free).")
+
+    info = {'matrix_free': Y_partial is not None}
+
+    # Step 3: Y_{I_i} = sum_j A_ij @ Omega_{J_j}  (row Allreduce)
+    if Y_partial is None:
+        Y_partial = A_local @ Omega_col_block
+    t0 = MPI.Wtime()
+    Y_local = reduce_Y_partial(Y_partial, row_comm)
+    info['t_Y_reduce'] = MPI.Wtime() - t0
     info['Y_local_shape'] = Y_local.shape
-    
-    # Step 4: Compute B = Ωᵀ @ Y (only processes in column 0 have unique row data)
-    # Use column communicator to avoid double-counting
+
+    # Step 4: B = Ωᵀ @ Y. Sum over the column communicator, so each row block
+    # I_i is counted exactly once.
     B = compute_B(Omega_row_local, Y_local, col_comm)
     info['B_shape'] = B.shape
-    
-    # Step 5: Compute B⁺
-    B_pinv, U_B, S_B = compute_B_pseudoinverse(B)
-    info['B_singular_values'] = S_B
-    
-    # Step 6: Compute Nyström factor Z
+
+    # Step 5: B⁺
+    B_pinv, _, lam_B = compute_B_pseudoinverse(B)
+    info['B_eigenvalues'] = lam_B
+
+    # Step 6: Nyström factor Z = Y B⁺^{1/2}
     Z_local = compute_nystrom_factors(Y_local, B_pinv)
     info['Z_local_shape'] = Z_local.shape
-    
-    # Step 7: Rank-k truncation
+
+    # Step 7: Rank-k truncation (C = ZᵀZ via column Allreduce)
     U_k_local, Lambda_k = truncate_nystrom_rank_k(Z_local, k, col_comm)
     info['Lambda_k'] = Lambda_k
-    
+
     return U_k_local, Lambda_k, info
 
 
@@ -357,10 +370,9 @@ def compute_nuclear_norm_approx(
 def compute_local_trace(A_local_diag: np.ndarray) -> float:
     """
     Compute local contribution to trace of A.
-    
-    For SPSD matrices, trace(A) = ||A||_* if A has unit eigenvalues,
-    but in general we need eigenvalues.
-    
+
+    For SPSD matrices, trace(A) = ||A||_* (sum of the non-negative eigenvalues).
+
     Args:
         A_local_diag: Diagonal elements of A_local (for diagonal blocks only)
         
@@ -378,21 +390,20 @@ def estimate_nuclear_norm_A(
     sample_size: int = 100,
 ) -> float:
     """
-    Estimate nuclear norm of A using trace (upper bound for SPSD).
-    
-    For SPSD matrices: ||A||_* = trace(A) = sum of eigenvalues
-    
-    This only works correctly when we sum diagonal blocks.
-    
+    Nuclear norm of A via its trace (exact for SPSD matrices).
+
+    For SPSD matrices: ||A||_* = trace(A) = sum of eigenvalues. The diagonal
+    of A lives in the diagonal blocks (i == j) of the process grid.
+
     Args:
         comm: MPI communicator
         A_local: Local kernel block
         is_diagonal_block: True if this is a diagonal block (i == j)
-        n: Global matrix dimension
-        sample_size: Not used for exact trace computation
-        
+        n: Global matrix dimension (unused)
+        sample_size: Unused
+
     Returns:
-        Nuclear norm of A (exact for SPSD via trace)
+        trace(A) = ||A||_*
     """
     # For SPSD, nuclear norm = trace = sum of diagonal elements
     if is_diagonal_block:
@@ -407,38 +418,44 @@ def estimate_nuclear_norm_A(
 
 
 def compute_relative_error(
-    Lambda_A: float,
+    trace_A: float,
     Lambda_k: np.ndarray,
-    U_k_local: np.ndarray,
-    col_comm: MPI.Comm,
+    rounding_tol: float = 1e-6,
 ) -> float:
     """
-    Compute relative error in nuclear norm.
-    
-    For SPSD matrices:
-        ||A - [[A_Nyst]]_k||_* = ||A||_* - ||[[A_Nyst]]_k||_*    (approximately)
-    
-    This is an approximation; exact error requires full eigendecomposition.
-    
+    Relative nuclear-norm error ||A - [[A_Nyst]]_k||_* / ||A||_*.
+
+    The Nyström approximation satisfies 0 <= [[A_Nyst]]_k <= A_Nyst <= A in the
+    Loewner order, so A - [[A_Nyst]]_k is PSD and its nuclear norm equals its
+    trace. Hence, exactly (up to rounding):
+
+        ||A - [[A_Nyst]]_k||_* = trace(A) - sum(Lambda_k)
+
+    A clearly negative value is therefore impossible and signals a broken
+    pipeline (e.g. a missing reduction), so it raises instead of being clipped.
+    Values within `rounding_tol` below zero are treated as rounding and
+    returned as 0.
+
     Args:
-        Lambda_A: Nuclear norm of A (= trace for SPSD)
-        Lambda_k: Top k eigenvalues of Nyström approximation
-        U_k_local: Local eigenvectors
-        col_comm: Column communicator
-        
+        trace_A: trace(A) = ||A||_* (equals n for an RBF kernel)
+        Lambda_k: Top k eigenvalues of the Nyström approximation
+        rounding_tol: Tolerance for small negative values caused by rounding
+
     Returns:
         Relative error ||A - [[A_Nyst]]_k||_* / ||A||_*
     """
-    # Nuclear norm of approximation
-    nystrom_nuclear = compute_nuclear_norm_approx(Lambda_k)
-    
-    # Relative error (approximate)
-    if Lambda_A > 0:
-        rel_error = (Lambda_A - nystrom_nuclear) / Lambda_A
-    else:
-        rel_error = 0.0
-    
-    return max(rel_error, 0.0)  # Ensure non-negative
+    if trace_A <= 0:
+        raise ValueError(f"trace(A) must be positive, got {trace_A}")
+
+    rel_error = (trace_A - compute_nuclear_norm_approx(Lambda_k)) / trace_A
+
+    if rel_error < -rounding_tol:
+        raise RuntimeError(
+            f"sum(Lambda_k) = {np.sum(Lambda_k):.6g} exceeds trace(A) = {trace_A:.6g} "
+            f"(relative error {rel_error:.3e}). This cannot happen for a valid "
+            f"Nyström approximation; the distributed computation is inconsistent."
+        )
+    return max(rel_error, 0.0)
 
 
 # Performance measurement utilities
@@ -571,100 +588,6 @@ def compute_numerical_rank(Lambda: np.ndarray, epsilon: float = 1e-10) -> int:
     return int(np.sum(Lambda > threshold))
 
 
-# Exact error computation via matrix-free operations
-
-def compute_exact_frobenius_error(
-    U_k_local: np.ndarray,
-    Lambda_k: np.ndarray,
-    A_local: np.ndarray,
-    Omega_row_local: np.ndarray,
-    Omega_col_block: np.ndarray,
-    row_comm: MPI.Comm,
-    col_comm: MPI.Comm,
-    is_diagonal_block: bool,
-) -> Tuple[float, float, float]:
-    """
-    Compute exact Frobenius norm error without forming the full n×n approximation.
-    
-    Uses the identity:
-        ||A - U_k Λ_k U_k^T||_F^2 = ||A||_F^2 - 2*trace(A U_k Λ_k U_k^T) + ||U_k Λ_k U_k^T||_F^2
-    
-    Each term can be computed efficiently:
-    - ||A||_F^2: Sum of squared elements (distributed)
-    - trace(A U_k Λ_k U_k^T) = sum_i λ_i * ||A^T u_i||^2 (matrix-vector products)
-    - ||U_k Λ_k U_k^T||_F^2 = sum_i λ_i^2 (just eigenvalues)
-    
-    Args:
-        U_k_local: Local eigenvectors, shape (n_rows_local, k)
-        Lambda_k: Eigenvalues, shape (k,)
-        A_local: Local kernel block A_ij
-        Omega_row_local: For computing A @ U_k
-        Omega_col_block: For computing A @ U_k
-        row_comm: Row communicator
-        col_comm: Column communicator
-        is_diagonal_block: True if this is a diagonal block (i == j)
-        
-    Returns:
-        rel_error: Relative Frobenius error ||A - A_approx||_F / ||A||_F
-        abs_error: Absolute Frobenius error ||A - A_approx||_F
-        A_fro: Frobenius norm of A
-    """
-    k = U_k_local.shape[1]
-    
-    # Term 1: ||A||_F^2 (sum of squared elements across all blocks)
-    A_fro_sq_local = np.sum(A_local ** 2)
-    A_fro_sq = col_comm.allreduce(A_fro_sq_local, op=MPI.SUM)
-    # Need to reduce across row as well for full matrix
-    A_fro_sq = row_comm.allreduce(A_fro_sq, op=MPI.SUM)
-    # Correct for double-counting by dividing by number of column processes
-    p_row = row_comm.Get_size()
-    A_fro_sq = A_fro_sq / p_row
-    
-    A_fro = np.sqrt(A_fro_sq)
-    
-    # Term 3: ||U_k Λ_k U_k^T||_F^2 = trace((U_k Λ_k U_k^T)^2) = sum_i λ_i^2
-    # Because U_k has orthonormal columns: ||U_k Λ U_k^T||_F^2 = ||Λ||_F^2 = sum(λ_i^2)
-    approx_fro_sq = np.sum(Lambda_k ** 2)
-    
-    # Term 2: trace(A U_k Λ_k U_k^T) = trace(U_k^T A U_k Λ_k)
-    # Compute U_k^T A U_k using distributed operations
-    # First compute A @ U_k (similar to A @ Omega)
-    
-    # Local contribution: A_ij @ U_k_j (where U_k_j is the column block j's U_k)
-    # This requires gathering U_k from all processes - simplify for diagonal
-    
-    # For efficiency, use trace(A U Λ U^T) = sum_i λ_i (u_i^T A u_i)
-    # We can compute u_i^T A u_i for local blocks
-    
-    # Simplified approach: compute diagonal of U_k^T A U_k locally
-    if is_diagonal_block:
-        # U_k_local^T @ A_local @ U_k_local gives k×k matrix
-        # We need the trace weighted by Lambda_k
-        UTAU_local = U_k_local.T @ A_local @ U_k_local
-    else:
-        # Off-diagonal blocks contribute differently
-        UTAU_local = np.zeros((k, k), dtype=np.float64)
-    
-    UTAU = np.zeros((k, k), dtype=np.float64)
-    col_comm.Allreduce(UTAU_local, UTAU, op=MPI.SUM)
-    
-    # trace(A U Λ U^T) = trace(U^T A U Λ) = sum_i λ_i * (U^T A U)_ii
-    trace_term = np.sum(np.diag(UTAU) * Lambda_k)
-    
-    # Error computation
-    # ||A - A_approx||_F^2 = ||A||_F^2 - 2*trace_term + ||A_approx||_F^2
-    error_fro_sq = A_fro_sq - 2 * trace_term + approx_fro_sq
-    
-    # Numerical stability: clamp to non-negative
-    error_fro_sq = max(0.0, error_fro_sq)
-    abs_error = np.sqrt(error_fro_sq)
-    
-    # Relative error
-    rel_error = abs_error / A_fro if A_fro > 0 else 0.0
-    
-    return float(rel_error), float(abs_error), float(A_fro)
-
-
 # Non-blocking communication
 
 def compute_Y_local_nonblocking(
@@ -771,10 +694,12 @@ def compute_nystrom_full_pipeline_nonblocking(
     rank: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
-    Full Nyström pipeline with non-blocking communication for better performance.
-    
-    Uses Iallreduce instead of Allreduce to overlap communication with computation.
-    Also supports adaptive rank selection.
+    Nyström pipeline using non-blocking collectives (Iallreduce).
+
+    Note: each request is currently waited on immediately, so there is no
+    actual overlap of communication and computation yet; this variant mainly
+    adds adaptive rank selection and spectral diagnostics. It requires an
+    explicit kernel block A_local.
     
     Args:
         A_local: Local kernel block
@@ -812,8 +737,8 @@ def compute_nystrom_full_pipeline_nonblocking(
     info['B_shape'] = B.shape
     
     # Step 3: Compute B^+
-    B_pinv, U_B, S_B = compute_B_pseudoinverse(B)
-    info['B_singular_values'] = S_B
+    B_pinv, _, lam_B = compute_B_pseudoinverse(B)
+    info['B_eigenvalues'] = lam_B
     
     # Step 4: Compute Z = Y @ B^(+1/2)
     Z_local = compute_nystrom_factors(Y_local, B_pinv)

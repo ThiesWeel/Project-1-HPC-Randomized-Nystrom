@@ -1,0 +1,5 @@
+numpy>=1.24
+mpi4py>=3.1
+matplotlib>=3.6
+psutil>=5.9   # peak-memory measurement on Windows (Linux/macOS use the resource module)
+pytest>=7     # tests only

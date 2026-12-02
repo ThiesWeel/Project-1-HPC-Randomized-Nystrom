@@ -70,8 +70,8 @@ def main():
     
     # Formatting
     ax.set_xlabel('Problem Size n', fontsize=12)
-    ax.set_ylabel('Peak Memory (GB)', fontsize=12)
-    ax.set_title('Memory Footprint: Explicit vs Streaming', fontsize=14, fontweight='bold')
+    ax.set_ylabel('Modelled peak memory (GB)', fontsize=12)
+    ax.set_title('Memory model: explicit vs streaming (float64, chunk = 1000 rows)', fontsize=13, fontweight='bold')
     ax.set_xticks(x)
     ax.set_xticklabels(n_labels, fontsize=11)
     ax.legend(loc='upper left', fontsize=10)
@@ -79,7 +79,7 @@ def main():
     # Log scale for y-axis (optional, but useful for large range)
     ax.set_yscale('log')
     ax.set_ylim(0.01, 200)
-    ax.set_ylabel('Peak Memory (GB, log scale)', fontsize=12)
+    ax.set_ylabel('Modelled peak memory (GB, log scale)', fontsize=12)
     
     # Grid
     ax.grid(axis='y', linestyle='--', alpha=0.5)

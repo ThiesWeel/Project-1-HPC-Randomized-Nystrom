@@ -9,12 +9,11 @@ Provides:
 
 import numpy as np
 from typing import Optional, Callable
-import gc
 
 
 def generate_features(global_indices, d, seed=42):
     """
-    NOTE: simple placeholder for MPI skeleton debugging.
+    Synthetic features (i.i.d. standard normal) for demos and tests.
     Generate deterministic feature vectors for given global indices.
     
     Each global index i produces the same feature vector x_i ∈ R^d
@@ -271,62 +270,55 @@ def recommend_chunk_size(
 
 def kernel_omega_product_chunked(
     X_rows: np.ndarray,
-    X_all: np.ndarray,
-    Omega: np.ndarray,
+    X_cols: np.ndarray,
+    Omega_cols: np.ndarray,
     sigma: float,
     chunk_size: int = 1000,
     verbose: bool = False,
+    use_cache_blocking: bool = False,
 ) -> np.ndarray:
     """
-    Compute Y = A @ Omega without forming full kernel matrix A.
-    
-    Instead of:
-        A = rbf_kernel(X_rows, X_all)  # n_rows x n memory
-        Y = A @ Omega                   # Another matrix multiply
-    
-    We compute:
-        Y[i, :] = sum_j K(x_i, x_j) * Omega[j, :]
-    
-    In chunks to save memory.
-    
+    Compute K(X_rows, X_cols) @ Omega_cols without storing the kernel block.
+
+    The kernel block is formed chunk_size rows at a time, multiplied with
+    Omega_cols and discarded, so peak memory is O(chunk_size * n_cols)
+    instead of O(n_rows * n_cols).
+
+    On the 2D process grid, rank (i, j) calls this with its row and column
+    features and obtains only its *partial* product A_ij @ Ω_{J_j}; it must
+    still be summed across the process row (nystrom.reduce_Y_partial, done by
+    compute_nystrom_full_pipeline via its Y_partial argument).
+
     Args:
         X_rows: Row features, shape (n_rows, d)
-        X_all: All features (for columns), shape (n, d)
-        Omega: Sketching matrix, shape (n, l)
+        X_cols: Column features, shape (n_cols, d)
+        Omega_cols: Rows of Ω matching the columns, shape (n_cols, l)
         sigma: RBF kernel bandwidth
-        chunk_size: Chunk size for rows
+        chunk_size: Number of kernel rows formed at a time
         verbose: Print progress
-        
+        use_cache_blocking: Build each chunk with the tiled (L2-blocked) kernel
+
     Returns:
-        Y: Matrix of shape (n_rows, l)
+        Y_partial: Matrix of shape (n_rows, l)
     """
     n_rows = X_rows.shape[0]
-    n = X_all.shape[0]
-    l = Omega.shape[1]
-    
-    # Pre-allocate output
-    Y = np.zeros((n_rows, l), dtype=np.float64)
-    
-    # Pre-compute column squared norms
-    X_all_sq = np.sum(X_all**2, axis=1, keepdims=True).T  # (1, n)
-    
-    # Process in row chunks
+    l = Omega_cols.shape[1]
+    kernel = rbf_kernel_block_cache_blocked if use_cache_blocking else rbf_kernel_block_naive
+
+    Y = np.empty((n_rows, l), dtype=np.float64)
     n_chunks = (n_rows + chunk_size - 1) // chunk_size
-    
+
     for chunk_idx in range(n_chunks):
         start_row = chunk_idx * chunk_size
         end_row = min(start_row + chunk_size, n_rows)
-        
+
         if verbose:
             print(f"  Y chunk {chunk_idx + 1}/{n_chunks}")
-        
-        # Compute kernel chunk using naive method and multiply
-        K_chunk = rbf_kernel_block_naive(X_rows[start_row:end_row, :], X_all, sigma)
-        Y[start_row:end_row, :] = K_chunk @ Omega
-        
-        del K_chunk
-        gc.collect()
-    
+
+        K_chunk = kernel(X_rows[start_row:end_row, :], X_cols, sigma)
+        Y[start_row:end_row, :] = K_chunk @ Omega_cols
+        del K_chunk  # freed immediately (reference count drops to zero)
+
     return Y
 
 

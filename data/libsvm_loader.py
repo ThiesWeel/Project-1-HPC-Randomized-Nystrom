@@ -129,13 +129,19 @@ def read_dataset(
     
     # Open file and read the requested subset
     with open(filename, 'r', encoding='utf-8') as f:
-        # Skip the first skip_lines lines
-        for _ in range(skip_lines):
-            next(f)
-        
-        # Read exactly line_count lines
-        for i in range(line_count):
-            line = next(f)
-            X[i, :] = parse_libsvm_line(line, feature_count, sep)
-    
+        try:
+            # Skip the first skip_lines lines
+            for _ in range(skip_lines):
+                next(f)
+
+            # Read exactly line_count lines
+            for i in range(line_count):
+                line = next(f)
+                X[i, :] = parse_libsvm_line(line, feature_count, sep)
+        except StopIteration:
+            raise ValueError(
+                f"{filename} has fewer than {skip_lines + line_count} lines "
+                f"(requested rows {skip_lines}..{skip_lines + line_count - 1})"
+            ) from None
+
     return X
